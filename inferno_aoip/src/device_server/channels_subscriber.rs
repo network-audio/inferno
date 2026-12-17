@@ -41,6 +41,7 @@ enum Command {
   Subscribe { local_channel_index: usize, tx_channel_name: String, tx_hostname: String },
   Unsubscribe { local_channel_index: usize },
   ForceRefresh,
+  SetMinLatencyNs { latency_ns: usize },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -151,6 +152,12 @@ impl ChannelsSubscriber {
   }
   pub async fn save_state(&self) {
     self.commands_sender.send(Command::ForceRefresh).await.log_and_forget();
+  }
+  /// Sets the minimum RX latency used when subscribing channels (Dante Controller's latency
+  /// setting, ARC `0x1101`). Flows already established keep the latency they negotiated;
+  /// new subscriptions take effect immediately.
+  pub async fn set_min_latency_ns(&self, latency_ns: usize) {
+    self.commands_sender.send(Command::SetMinLatencyNs { latency_ns }).await.log_and_forget();
   }
   pub async fn shutdown(&self) {
     self.commands_sender.send(Command::Shutdown).await.log_and_forget();
@@ -1215,6 +1222,10 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
         self.unsubscribe(local_channel_index, true).await;
       }
       Command::ForceRefresh => {}
+      Command::SetMinLatencyNs { latency_ns } => {
+        info!("minimum RX latency set to {latency_ns} ns");
+        self.min_latency_ns = latency_ns;
+      }
     };
     return true;
   }

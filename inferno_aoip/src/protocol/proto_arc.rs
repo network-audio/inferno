@@ -11,6 +11,35 @@ use super::req_resp::{Connection, HEADER_LENGTH};
 pub const PACKET_SIZE_SOFT_LIMIT: usize = 800;
 pub const PORT: u16 = 4440;
 
+/// The fixed preamble of a latency write (ARC `0x1101`, Set Device Properties), as sent by
+/// Dante Controller: property `0x8205` (configured latency) with template values for
+/// `0x0211`/`0x8301`/`0x0310`, then property IDs `0x8302` and `0x8306` whose values are the
+/// two trailing u32s. Cross-checked against netaudio's `build_set_latency_for_protocol`
+/// (network-audio-controller), verified live against Dante Virtual Soundcard.
+pub const LATENCY_SET_PREAMBLE: [u8; 22] = [
+  0x05, 0x04, 0x82, 0x05, 0x00, 0x20, 0x02, 0x11, 0x00, 0x04, 0x83, 0x01, 0x00, 0x24, 0x03, 0x10,
+  0x00, 0x04, 0x83, 0x02, 0x83, 0x06,
+];
+
+/// Parses the content of an ARC `0x1101` (Set Device Properties) request that sets latency:
+/// `u16(0)` + [`LATENCY_SET_PREAMBLE`] + the latency in nanoseconds (u32 BE) twice.
+/// Returns `None` for anything else, so callers can log unrecognized property writes instead
+/// of guessing at them.
+pub fn parse_latency_setting_write(content: &[u8]) -> Option<usize> {
+  if content.len() != 2 + LATENCY_SET_PREAMBLE.len() + 8 {
+    return None;
+  }
+  if content[0..2] != [0, 0] || content[2..24] != LATENCY_SET_PREAMBLE {
+    return None;
+  }
+  let first = u32::from_be_bytes([content[24], content[25], content[26], content[27]]) as usize;
+  let second = u32::from_be_bytes([content[28], content[29], content[30], content[31]]) as usize;
+  if first != second {
+    error!("0x1101 latency write: the two latency values differ ({first} vs {second}); using the first");
+  }
+  Some(first)
+}
+
 /// Entries per page of the receive channel list (0x3000). Controllers reject
 /// a receive page holding more entries than this.
 pub const RX_CHANNELS_PAGE_SIZE: usize = 16;
@@ -995,6 +1024,58 @@ mod page_tests {
     });
     assert!(more);
     assert_eq!((body[0], body[1]), (16, 16));
+  }
+
+}
+
+#[cfg(test)]
+mod latency_setting_write_tests {
+  use super::*;
+
+  /// The exact packet netaudio's `build_set_latency_for_protocol` produces for a 1 ms latency
+  /// write (content after the 10-byte ARC header).
+  fn netaudio_latency_write(latency_ns: u32) -> Vec<u8> {
+    let mut content = vec![0, 0];
+    content.extend_from_slice(&LATENCY_SET_PREAMBLE);
+    content.extend_from_slice(&latency_ns.to_be_bytes());
+    content.extend_from_slice(&latency_ns.to_be_bytes());
+    content
+  }
+
+  #[test]
+  fn parses_the_latency_write_netaudio_builds() {
+    assert_eq!(parse_latency_setting_write(&netaudio_latency_write(1_000_000)), Some(1_000_000));
+    assert_eq!(parse_latency_setting_write(&netaudio_latency_write(250_000)), Some(250_000));
+    assert_eq!(parse_latency_setting_write(&netaudio_latency_write(0)), Some(0));
+  }
+
+  #[test]
+  fn rejects_wrong_length() {
+    let full = netaudio_latency_write(1_000_000);
+    for len in 0..full.len() {
+      assert!(parse_latency_setting_write(&full[..len]).is_none(), "prefix of {len} bytes accepted");
+    }
+    let mut longer = full.clone();
+    longer.push(0);
+    assert!(parse_latency_setting_write(&longer).is_none());
+  }
+
+  #[test]
+  fn rejects_wrong_preamble_or_leading_word() {
+    let mut content = netaudio_latency_write(1_000_000);
+    content[2] ^= 0xff; // first preamble byte
+    assert!(parse_latency_setting_write(&content).is_none());
+    let mut content = netaudio_latency_write(1_000_000);
+    content[0] = 1; // leading u16 not zero
+    assert!(parse_latency_setting_write(&content).is_none());
+  }
+
+  #[test]
+  fn differing_latency_values_use_the_first() {
+    let mut content = netaudio_latency_write(1_000_000);
+    let last = content.len() - 4;
+    content[last..].copy_from_slice(&2_000_000u32.to_be_bytes());
+    assert_eq!(parse_latency_setting_write(&content), Some(1_000_000));
   }
 
 }
