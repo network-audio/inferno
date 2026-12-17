@@ -32,6 +32,11 @@ use super::req_resp::{make_packet, req_resp_packet, HEADER_LENGTH};
 
 pub const PORT: u16 = 4455;
 
+/// The flow-control start code Inferno sends in its requests. It looks like a version number, so
+/// Inferno forces its own instead of the transmitter's advertised `dbcp1` (see
+/// `send_and_wait_for_reply`).
+pub const START_CODE: u16 = 0x1102;
+
 #[derive(Error, Debug)]
 pub enum FlowControlError {
   #[error("flow not found")]
@@ -191,7 +196,7 @@ impl FlowsControlClient {
     content: &[u8],
   ) -> Result<req_resp_packet::View<&'a [u8]>, Box<dyn Error>> {
     let send_seqnum = self.seqnum.fetch_add(1, Ordering::AcqRel);
-    let pkt_to_send = make_packet(recvbuf, /*start_code*/ 0x1102, send_seqnum, opcode1, 0, content);
+    let pkt_to_send = make_packet(recvbuf, START_CODE, send_seqnum, opcode1, 0, content);
     socket.send(pkt_to_send).await?;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
