@@ -11,6 +11,7 @@ use netdev::mac::MacAddr;
 
 use crate::device_info::{Channel, DeviceInfo};
 use crate::protocol::flows_control::PORT as FLOWS_CONTROL_PORT;
+use crate::{common::ClockDiff, device_server::flows_tx::DEFAULT_CLOCK_OFFSET_NS};
 use crate::protocol::mcast::INFO_REQUEST_PORT;
 use crate::protocol::proto_arc::PORT as ARC_PORT;
 use crate::protocol::proto_cmc::PORT as CMC_PORT;
@@ -305,6 +306,8 @@ fn create_self_info(
 pub struct Settings {
   pub self_info: DeviceInfo,
   pub tx_latency_ns: u32,
+  /// how many nanoseconds in the past transmit packets are timestamped (`TX_CLOCK_OFFSET_NS`)
+  pub tx_clock_offset_ns: ClockDiff,
   pub clock_source: ClockSourceKind,
   /// lead the network's clock when there's no better leader (`CLOCK_LEADER=auto`, the default; with
   /// `CLOCK_SOURCE=ptpv1`)
@@ -423,6 +426,12 @@ impl Settings {
       self_info,
       tx_latency_ns: parse(&config, "TX_LATENCY_NS", "must be a latency in nanoseconds, e.g. 10000000")?
         .unwrap_or(10_000_000),
+      tx_clock_offset_ns: parse(
+        &config,
+        "TX_CLOCK_OFFSET_NS",
+        "must be an integer number of nanoseconds, e.g. -500000",
+      )?
+      .unwrap_or(DEFAULT_CLOCK_OFFSET_NS),
       clock_source,
       clock_leader,
       clock_path: config.get("CLOCK_PATH").map(PathBuf::from),
