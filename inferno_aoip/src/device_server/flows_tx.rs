@@ -45,8 +45,7 @@ pub const MIN_SLEEP: Duration = Duration::from_millis(0); // to save CPU cycles,
 // it's better to have the clock in the past than in the future - otherwise Dante devices receiving from us go mad and fart
 /// Default TX timestamp offset: packets are stamped 500 µs in the past. Configurable with
 /// `TX_CLOCK_OFFSET_NS`; a smaller (less negative) offset can reduce late packets at low latency
-/// settings on a well-tuned machine, but risks timestamps in the future when the transmit thread
-/// falls behind.
+/// settings, but risks timestamps in the future for receivers whose clock is behind ours.
 pub(crate) const DEFAULT_CLOCK_OFFSET_NS: ClockDiff = -500_000;
 
 pub type SamplesRequestCallback = Box<dyn FnMut(Clock, usize, &mut [Sample]) + Send + 'static>;

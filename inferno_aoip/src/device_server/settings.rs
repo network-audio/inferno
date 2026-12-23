@@ -30,6 +30,7 @@ pub const KEYS: &[&str] = &[
   "TX_CHANNELS",
   "RX_LATENCY_NS",
   "TX_LATENCY_NS",
+  "TX_CLOCK_OFFSET_NS",
   "TX_SOURCE_BIT_DEPTH",
   "CLOCK_SOURCE",
   "CLOCK_LEADER",
@@ -306,7 +307,7 @@ fn create_self_info(
 pub struct Settings {
   pub self_info: DeviceInfo,
   pub tx_latency_ns: u32,
-  /// how many nanoseconds in the past transmit packets are timestamped (`TX_CLOCK_OFFSET_NS`)
+  /// added to the timestamps of transmitted packets, zero or negative: in the past (`TX_CLOCK_OFFSET_NS`)
   pub tx_clock_offset_ns: ClockDiff,
   pub clock_source: ClockSourceKind,
   /// lead the network's clock when there's no better leader (`CLOCK_LEADER=auto`, the default; with
@@ -399,6 +400,23 @@ impl Settings {
       return Err(invalid("TX_SOURCE_BIT_DEPTH", &tx_source_bit_depth.to_string(), bit_depth_error));
     }
 
+    let tx_latency_ns: u32 =
+      parse(&config, "TX_LATENCY_NS", "must be a latency in nanoseconds, e.g. 10000000")?
+        .unwrap_or(10_000_000);
+    let offset_error = "must be an integer number of nanoseconds, e.g. -500000";
+    let tx_clock_offset_ns = match parse::<ClockDiff>(&config, "TX_CLOCK_OFFSET_NS", offset_error)? {
+      None => DEFAULT_CLOCK_OFFSET_NS,
+      // stamped in the future, or so old that every packet arrives after its playout time
+      Some(offset) if offset > 0 || offset.unsigned_abs() as u64 >= tx_latency_ns as u64 => {
+        return Err(invalid(
+          "TX_CLOCK_OFFSET_NS",
+          &offset.to_string(),
+          format!("must be zero or negative, and less than TX_LATENCY_NS ({tx_latency_ns}) in the past"),
+        ));
+      }
+      Some(offset) => offset,
+    };
+
     let clock_source = match config.get("CLOCK_SOURCE") {
       None => ClockSourceKind::platform_default(),
       Some(name) => ClockSourceKind::from_name(name).ok_or_else(|| {
@@ -424,14 +442,8 @@ impl Settings {
     };
     let mut result = Self {
       self_info,
-      tx_latency_ns: parse(&config, "TX_LATENCY_NS", "must be a latency in nanoseconds, e.g. 10000000")?
-        .unwrap_or(10_000_000),
-      tx_clock_offset_ns: parse(
-        &config,
-        "TX_CLOCK_OFFSET_NS",
-        "must be an integer number of nanoseconds, e.g. -500000",
-      )?
-      .unwrap_or(DEFAULT_CLOCK_OFFSET_NS),
+      tx_latency_ns,
+      tx_clock_offset_ns,
       clock_source,
       clock_leader,
       clock_path: config.get("CLOCK_PATH").map(PathBuf::from),
@@ -537,6 +549,22 @@ mod tests {
     assert_eq!(error_key(&[("RX_CHANNELS", "two")]), "RX_CHANNELS");
     assert_eq!(error_key(&[("TX_SOURCE_BIT_DEPTH", "20")]), "TX_SOURCE_BIT_DEPTH");
     assert_eq!(error_key(&[("USE_SAFE_CLOCK", "maybe")]), "USE_SAFE_CLOCK");
+  }
+
+  #[test]
+  fn tx_clock_offset() {
+    assert_eq!(settings(&[]).unwrap().tx_clock_offset_ns, -500_000);
+    for (value, expected) in [("-93000", -93_000), ("0", 0), ("-9999999", -9_999_999)] {
+      assert_eq!(settings(&[("TX_CLOCK_OFFSET_NS", value)]).unwrap().tx_clock_offset_ns, expected);
+    }
+    for value in ["1", "-10000000", "-9223372036854775808", "-0.5ms"] {
+      assert_eq!(error_key(&[("TX_CLOCK_OFFSET_NS", value)]), "TX_CLOCK_OFFSET_NS", "{value}");
+    }
+    // the default offset doesn't restrict TX_LATENCY_NS
+    assert!(settings(&[("TX_LATENCY_NS", "250000")]).is_ok());
+    // applications warn about, or refuse, settings which aren't known
+    let config = [("TX_CLOCK_OFFSET_NS".to_string(), "-93000".to_string())].into();
+    assert!(Settings::unknown_keys(&config, &[]).is_empty());
   }
 
   /// e.g. ALSA arguments defaulting to "" when not given
