@@ -1,4 +1,5 @@
 use crate::{common::*, device_info::DeviceInfo};
+use crate::protocol::flows_control::START_CODE;
 use std::{
   collections::BTreeMap,
   error::Error,
@@ -231,6 +232,18 @@ impl MdnsClient {
     }
   }
 
+  /// Like `parse_int_from_dict`, but returns `Ok(None)` when the key is absent: older firmware
+  /// doesn't advertise every key modern devices do. A present-but-unparseable value is still an error.
+  fn parse_optional_int_from_dict(
+    dict: &BTreeMap<String, String>,
+    key: &str,
+  ) -> Result<Option<usize>, Box<dyn Error>> {
+    match dict.get(key) {
+      None => Ok(None),
+      Some(_) => Self::parse_int_from_dict(dict, key).map(Some),
+    }
+  }
+
   pub async fn query_chan(
     &self,
     tx_hostname: &str,
@@ -239,10 +252,25 @@ impl MdnsClient {
     let full_name = format!("{}@{}", tx_channel_name, tx_hostname);
     let fqdn = [&full_name, "_netaudio-chan", "_udp", "local"];
     let result = self.query(&fqdn).await?;
-    let parse_int =
-      |key| -> Result<usize, Box<dyn Error>> { Self::parse_int_from_dict(&result.properties, key) };
+    Self::advertised_channel(result.addr, tx_hostname, &result.properties)
+  }
+
+  /// Builds an `AdvertisedChannel` from a `_netaudio-chan` TXT record.
+  ///
+  /// Besides the keys modern firmware advertises, this accepts records from older firmware
+  /// (e.g. Yamaha MY16-AUD2, `router_vers` 2.6.x; issue #60): a single `fpp` value instead of
+  /// "max,min", and missing `dbcp1` / `latency_ns`.
+  fn advertised_channel(
+    addr: SocketAddr,
+    tx_hostname: &str,
+    properties: &TxtEntries,
+  ) -> Result<AdvertisedChannel, Box<dyn Error>> {
+    let parse_int = |key| -> Result<usize, Box<dyn Error>> { Self::parse_int_from_dict(properties, key) };
+    let parse_optional_int = |key| -> Result<Option<usize>, Box<dyn Error>> {
+      Self::parse_optional_int_from_dict(properties, key)
+    };
     let mut multicast = None;
-    for (key, value) in &result.properties {
+    for (key, value) in properties {
       if key.starts_with("b.") {
         multicast = Some(PointerToMulticast {
           tx_hostname: tx_hostname.to_owned(),
@@ -264,41 +292,52 @@ impl MdnsClient {
         break;
       }
     }
-    let (fpp1, fpp2) = result
-      .properties
+    let fpp = properties
       .get("fpp")
-      .ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?
-      .split_once(",")
-      .ok_or(Box::new(io::Error::from(io::ErrorKind::InvalidData)))?;
-    return Ok(AdvertisedChannel {
-      addr: result.addr,
+      .ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?;
+    // Older firmware advertises a single fpp value instead of "max,min"; treat it as both.
+    let (fpp_max, fpp_min) = match fpp.split_once(",") {
+      Some((max, min)) => (max, min),
+      None => (fpp.as_str(), fpp.as_str()),
+    };
+    Ok(AdvertisedChannel {
+      addr,
       tx_channels_per_flow: parse_int("nchan")?,
       tx_channel_id: parse_int("id")? as u16,
       bits_per_sample: parse_int("enc").or_else(|_| parse_int("en"))? as u32,
-      dbcp1: parse_int("dbcp1")? as u16,
-      fpp_min: fpp2.parse()?,
-      fpp_max: fpp1.parse()?,
-      min_rx_latency_ns: parse_int("latency_ns")?,
+      // Older firmware doesn't advertise dbcp1. Inferno forces its own flow-control start code
+      // anyway (see protocol::flows_control::START_CODE), so this value only matters for the
+      // "all channels from one server agree" check; defaulting to our own start code keeps that
+      // check consistent.
+      dbcp1: parse_optional_int("dbcp1")?.unwrap_or(START_CODE as usize) as u16,
+      fpp_min: fpp_min.parse()?,
+      fpp_max: fpp_max.parse()?,
+      // Older firmware doesn't advertise latency_ns; 0 means "no minimum from the transmitter",
+      // so the receiver's own latency setting applies (callers take max(advertised, own)).
+      min_rx_latency_ns: parse_optional_int("latency_ns")?.unwrap_or(0),
       multicast,
-    });
+    })
   }
 
   pub async fn query_bund(&self, full_name: &str) -> Result<AdvertisedBundle, Box<dyn Error>> {
     let fqdn = [full_name, "_netaudio-bund", "_udp", "local"];
     let result = self.query(&fqdn).await?;
-    let parse_int =
-      |key| -> Result<usize, Box<dyn Error>> { Self::parse_int_from_dict(&result.properties, key) };
-    let ip =
-      result.properties.get("a.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
-    let port =
-      result.properties.get("p.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
+    Self::advertised_bundle(&result.properties)
+  }
+
+  /// Builds an `AdvertisedBundle` from a `_netaudio-bund` TXT record. Like in channel records,
+  /// `latency_ns` may be missing (older firmware).
+  fn advertised_bundle(properties: &TxtEntries) -> Result<AdvertisedBundle, Box<dyn Error>> {
+    let parse_int = |key| -> Result<usize, Box<dyn Error>> { Self::parse_int_from_dict(properties, key) };
+    let ip = properties.get("a.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
+    let port = properties.get("p.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
     let media_addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
     return Ok(AdvertisedBundle {
       tx_channels_per_flow: parse_int("nchan")?,
       tx_bundle_id: parse_int("id")? as u16,
       bits_per_sample: parse_int("enc").or_else(|_| parse_int("en"))? as u32,
       fpp: parse_int("fpp")? as u16,
-      min_rx_latency_ns: parse_int("latency_ns")?,
+      min_rx_latency_ns: Self::parse_optional_int_from_dict(properties, "latency_ns")?.unwrap_or(0),
       media_addr,
     });
   }
@@ -319,5 +358,118 @@ mod address_answer_tests {
     assert!(!has_answer_for_name(&[], &queried));
     assert!(!has_answer_for_name(&[other], &queried));
     assert!(has_answer_for_name(&[matching], &queried));
+  }
+}
+
+#[cfg(test)]
+mod advertised_channel_tests {
+  use super::*;
+
+  fn txt(pairs: &[(&str, &str)]) -> TxtEntries {
+    pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+  }
+
+  fn addr() -> SocketAddr {
+    "192.168.1.10:4455".parse().unwrap()
+  }
+
+  #[test]
+  fn modern_record_parses_as_before() {
+    // RedNet A16R, captured on the wire (Inferno-FPGA captures/netaudio_chan_A16R.txt)
+    let props = txt(&[
+      ("txtvers", "2"),
+      ("dbcp", "0x1004"),
+      ("dbcp1", "0x1200"),
+      ("id", "1"),
+      ("rate", "48000"),
+      ("pcm", "3 4"),
+      ("enc", "24"),
+      ("en", "24"),
+      ("latency_ns", "500000"),
+      ("fpp", "8,2"),
+      ("nchan", "64"),
+      ("at2", ""),
+    ]);
+    let ch = MdnsClient::advertised_channel(addr(), "rednet-a16r", &props).unwrap();
+    assert_eq!(ch.tx_channels_per_flow, 64);
+    assert_eq!(ch.tx_channel_id, 1);
+    assert_eq!(ch.bits_per_sample, 24);
+    assert_eq!(ch.dbcp1, 0x1200);
+    assert_eq!(ch.fpp_min, 2);
+    assert_eq!(ch.fpp_max, 8);
+    assert_eq!(ch.min_rx_latency_ns, 500_000);
+    assert!(ch.multicast.is_none());
+  }
+
+  #[test]
+  fn old_firmware_record_without_dbcp1_latency_or_comma_fpp() {
+    // Yamaha MY16-AUD2 (router_vers 2.6.12b), issue #60: no dbcp1, no latency_ns, single fpp
+    let props = txt(&[
+      ("txtvers", "2"),
+      ("dbcp", "0x1004"),
+      ("id", "1"),
+      ("rate", "48000"),
+      ("enc", "24"),
+      ("nchan", "8"),
+      ("nred", "1"),
+      ("fpp", "1"),
+      ("default", ""),
+    ]);
+    let ch = MdnsClient::advertised_channel(addr(), "my16-aud2", &props).unwrap();
+    assert_eq!(ch.tx_channels_per_flow, 8);
+    assert_eq!(ch.bits_per_sample, 24);
+    // default: Inferno's own flow-control start code (it forces this anyway)
+    assert_eq!(ch.dbcp1, START_CODE);
+    assert_eq!(ch.fpp_min, 1);
+    assert_eq!(ch.fpp_max, 1);
+    // 0 = no minimum from the transmitter; the receiver's own setting applies
+    assert_eq!(ch.min_rx_latency_ns, 0);
+  }
+
+  #[test]
+  fn bundle_key_is_parsed() {
+    let props = txt(&[
+      ("id", "1"),
+      ("enc", "24"),
+      ("nchan", "8"),
+      ("fpp", "16,2"),
+      ("latency_ns", "1000000"),
+      ("b.32", "4"),
+    ]);
+    let ch = MdnsClient::advertised_channel(addr(), "dev", &props).unwrap();
+    let m = ch.multicast.unwrap();
+    assert_eq!(m.bundle_id, 32);
+    assert_eq!(m.channel_in_bundle, 3); // the 4th channel of the bundle, zero-based
+    assert_eq!(m.tx_hostname, "dev");
+  }
+
+  #[test]
+  fn bundle_record_without_latency() {
+    let mut props =
+      txt(&[("id", "1"), ("enc", "24"), ("nchan", "8"), ("fpp", "16"), ("a.0", "239.255.1.2"), ("p.0", "4321")]);
+    let bundle = MdnsClient::advertised_bundle(&props).unwrap();
+    assert_eq!(bundle.min_rx_latency_ns, 0);
+    assert_eq!(bundle.media_addr, "239.255.1.2:4321".parse().unwrap());
+    props.insert("latency_ns".to_owned(), "1000000".to_owned());
+    assert_eq!(MdnsClient::advertised_bundle(&props).unwrap().min_rx_latency_ns, 1_000_000);
+  }
+
+  #[test]
+  fn missing_required_key_still_fails() {
+    // fpp is required even on old firmware; without it there's nothing to request a flow with
+    let props = txt(&[("id", "1"), ("enc", "24"), ("nchan", "8")]);
+    assert!(MdnsClient::advertised_channel(addr(), "dev", &props).is_err());
+  }
+
+  #[test]
+  fn present_but_unparseable_optional_key_still_fails() {
+    let props = txt(&[
+      ("id", "1"),
+      ("enc", "24"),
+      ("nchan", "8"),
+      ("fpp", "8,2"),
+      ("dbcp1", "not-a-number"),
+    ]);
+    assert!(MdnsClient::advertised_channel(addr(), "dev", &props).is_err());
   }
 }
