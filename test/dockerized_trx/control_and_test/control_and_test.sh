@@ -34,10 +34,11 @@ echo "✅ device list test passed ($((`date +%s`-start)) s after start)"
 
 substart=$(date +%s)
 
-# subscribe "TX n" -> "RX n" for all channels (netaudio bulk mode), in parallel
+# subscribe "TX n" -> "RX n" for all channels (netaudio bulk mode), in parallel. Each with a home of
+# its own: netaudio (0.6.6) locks its journal there, and fails if another one is running
 pids=""
 for route in $routes; do
-    netaudio subscription add --tx ${route%:*} --rx ${route#*:} &
+    HOME=$(mktemp -d) netaudio subscription add --tx ${route%:*} --rx ${route#*:} &
     pids="$pids $!"
 done
 for pid in $pids; do
