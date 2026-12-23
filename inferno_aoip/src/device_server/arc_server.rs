@@ -657,6 +657,29 @@ pub async fn run_server(
           ]; */
           conn.respond(&content).await;
         }
+        0x1101 => {
+          // Set Device Properties. Dante Controller sends this to change the device's latency setting.
+          // The recognized layout is the latency write; other property writes are logged for
+          // reference and left unanswered, as unknown opcodes were before.
+          let content = request.content();
+          match parse_latency_setting_write(content) {
+            Some(latency_ns) => {
+              // don't report success for a latency which isn't applied (refused, or no receiver running)
+              let applied = match &subscriber {
+                Some(channels_recv) => channels_recv.set_min_latency_ns(latency_ns).await,
+                None => false,
+              };
+              if applied {
+                conn.respond(&[]).await;
+              } else {
+                conn.respond_with_code(0xFFFF /* TODO */, &[]).await;
+              }
+            }
+            None => {
+              warn!("received unsupported 0x1101 property write, content {}", hex::encode(content));
+            }
+          }
+        }
         0x3300 => {
           // WTF: this is necessary to avoid 'clock domain mismatch' error in DC
           conn.respond(&[0x38, 0x00, 0x38, 0xfd, 0x38, 0xfe, 0x38, 0xff]).await;

@@ -85,3 +85,42 @@ async fn tx_flow_labels_returns_an_empty_page() {
   server.shutdown().await;
   assert_eq!(content, [2, 0]);
 }
+
+/// Asks the device to set its latency (like Dante Controller and netaudio), returns the result code.
+fn set_latency(arc_port: u16, latency_ns: u32) -> u16 {
+  let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+  socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+  let mut content =
+    hex::decode("000005048205002002110004830100240310000483028306").unwrap();
+  content.extend_from_slice(&latency_ns.to_be_bytes());
+  content.extend_from_slice(&latency_ns.to_be_bytes());
+  let mut packet = Vec::new();
+  for word in [ARC_START_CODE, (HEADER_LENGTH + content.len()) as u16, 1, 0x1101, 0] {
+    packet.extend_from_slice(&word.to_be_bytes());
+  }
+  packet.extend_from_slice(&content);
+  socket.send_to(&packet, ("127.0.0.1", arc_port)).unwrap();
+
+  let mut buf = [0u8; 1500];
+  let len = socket.recv(&mut buf).expect("no ARC response");
+  assert_eq!(len, HEADER_LENGTH);
+  u16::from_be_bytes([buf[8], buf[9]])
+}
+
+/// Success is only reported for latencies which are applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn latency_is_set_only_while_receiving_and_in_range() {
+  const OK: u16 = 1;
+  let settings = make_settings("arc_latency", 32, 19400, 2, 0);
+  let port = settings.self_info.arc_port;
+  let mut server = DeviceServer::start(settings).await;
+  let set = |ns| async move { tokio::task::spawn_blocking(move || set_latency(port, ns)).await.unwrap() };
+  assert_ne!(set(1_000_000).await, OK, "no receiver running");
+
+  server.receive_with_callback(Box::new(|_, _| {})).await;
+  assert_eq!(set(1_000_000).await, OK);
+  assert_eq!(set(40_000_000).await, OK);
+  assert_ne!(set(0).await, OK);
+  assert_ne!(set(u32::MAX).await, OK);
+  server.shutdown().await;
+}

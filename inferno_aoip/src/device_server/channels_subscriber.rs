@@ -41,6 +41,7 @@ enum Command {
   Subscribe { local_channel_index: usize, tx_channel_name: String, tx_hostname: String },
   Unsubscribe { local_channel_index: usize },
   ForceRefresh,
+  SetMinLatencyNs { latency_ns: usize },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -71,6 +72,8 @@ pub struct ChannelsSubscriber {
   commands_sender: mpsc::Sender<Command>,
   subscriptions_info: Arc<RwLock<Vec<Option<SubscriptionInfo>>>>,
   flows_info: Arc<RwLock<Vec<Option<FlowInfo>>>>,
+  /// the highest latency `set_min_latency_ns` accepts
+  max_latency_ns: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +109,7 @@ impl ChannelsSubscriber {
       commands_sender: tx,
       subscriptions_info: Arc::new(RwLock::new(vec![None; self_info.rx_channels.len()])),
       flows_info: flows_recv.flows_info.clone(),
+      max_latency_ns: channels_buffering.max_latency_ns(self_info.latency_ns),
     };
     let mut internal = ChannelsSubscriberInternal::<P, B>::new(
       rx,
@@ -152,6 +156,22 @@ impl ChannelsSubscriber {
   pub async fn save_state(&self) {
     self.commands_sender.send(Command::ForceRefresh).await.log_and_forget();
   }
+  /// Sets the minimum RX latency used when subscribing channels (Dante Controller's latency
+  /// setting, ARC `0x1101`). Flows already established keep the latency they negotiated;
+  /// flows created from now on use the new one.
+  /// Returns false, changing nothing, if the latency is out of the range that works here: packets would
+  /// always be late, or be written over samples the application hasn't read yet.
+  pub async fn set_min_latency_ns(&self, latency_ns: usize) -> bool {
+    if !(MIN_SETTABLE_LATENCY_NS..=self.max_latency_ns).contains(&latency_ns) {
+      warn!(
+        "refusing to set RX latency to {latency_ns} ns: must be from {MIN_SETTABLE_LATENCY_NS} to {} ns",
+        self.max_latency_ns
+      );
+      return false;
+    }
+    self.commands_sender.send(Command::SetMinLatencyNs { latency_ns }).await.log_and_forget();
+    true
+  }
   pub async fn shutdown(&self) {
     self.commands_sender.send(Command::Shutdown).await.log_and_forget();
   }
@@ -163,7 +183,13 @@ impl ChannelsSubscriber {
   }
 }
 
+/// Range of latencies Dante devices can be set to
+const MIN_SETTABLE_LATENCY_NS: usize = 150_000;
+const MAX_SETTABLE_LATENCY_NS: usize = 40_000_000;
+
 pub trait ChannelsBuffering<P: ProxyToSamplesBuffer> {
+  /// The highest latency which may be set while running, if the device was started with `configured_ns`.
+  fn max_latency_ns(&self, configured_ns: usize) -> usize;
   fn connect_channel(
     &mut self,
     start_time: Clock,
@@ -197,6 +223,9 @@ impl OwnedBuffering {
 }
 
 impl ChannelsBuffering<OwnedBuffer<Atomic<Sample>>> for OwnedBuffering {
+  fn max_latency_ns(&self, configured_ns: usize) -> usize {
+    configured_ns.max(MAX_SETTABLE_LATENCY_NS)
+  }
   fn connect_channel(
     &mut self,
     start_time: Clock,
@@ -252,6 +281,10 @@ impl ExternalBuffering {
 }
 
 impl ChannelsBuffering<ExternalBuffer<Atomic<Sample>>> for ExternalBuffering {
+  /// Applications (e.g. the ALSA plugin) size their buffers for the configured latency.
+  fn max_latency_ns(&self, configured_ns: usize) -> usize {
+    configured_ns
+  }
   fn connect_channel(
     &mut self,
     start_time: Clock,
@@ -1215,6 +1248,10 @@ impl<P: ProxyToSamplesBuffer + Sync + Send + 'static, B: ChannelsBuffering<P>>
         self.unsubscribe(local_channel_index, true).await;
       }
       Command::ForceRefresh => {}
+      Command::SetMinLatencyNs { latency_ns } => {
+        info!("minimum RX latency set to {latency_ns} ns");
+        self.min_latency_ns = latency_ns;
+      }
     };
     return true;
   }
@@ -1316,9 +1353,41 @@ mod unsubscribe_readback_tests {
         status: SubscriptionStatus::Unresolved,
       })])),
       flows_info: Arc::new(RwLock::new(vec![])),
+      max_latency_ns: 10_000_000,
     };
     subscriber.unsubscribe(0).await;
     assert!(subscriber.subscriptions_info.read().unwrap()[0].is_none());
     assert!(matches!(rx.try_recv().unwrap(), Command::Unsubscribe { local_channel_index: 0 }));
+  }
+}
+
+#[cfg(test)]
+mod set_latency_tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn only_latencies_in_range_are_set() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let subscriber = ChannelsSubscriber {
+      commands_sender: tx,
+      subscriptions_info: Arc::new(RwLock::new(vec![])),
+      flows_info: Arc::new(RwLock::new(vec![])),
+      max_latency_ns: 10_000_000,
+    };
+    for refused in [0, 149_999, 10_000_001, u32::MAX as usize] {
+      assert!(!subscriber.set_min_latency_ns(refused).await, "{refused}");
+      assert!(rx.try_recv().is_err(), "{refused}");
+    }
+    for accepted in [150_000, 1_000_000, 10_000_000] {
+      assert!(subscriber.set_min_latency_ns(accepted).await, "{accepted}");
+      assert!(matches!(rx.try_recv().unwrap(), Command::SetMinLatencyNs { latency_ns } if latency_ns == accepted));
+    }
+  }
+
+  /// Buffers of the application are sized for the configured latency, ours aren't.
+  #[test]
+  fn external_buffers_limit_the_latency_to_the_configured_one() {
+    let external = ExternalBuffering::new(vec![], 0);
+    assert_eq!(external.max_latency_ns(10_000_000), 10_000_000);
   }
 }

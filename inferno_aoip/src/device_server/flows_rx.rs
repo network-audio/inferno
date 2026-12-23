@@ -180,8 +180,17 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
       // closing ahead (below) must stay within what packets already write (latency ahead), otherwise the
       // closed silence would overwrite samples readers haven't read yet
       .min(Duration::from_nanos(
-        self.default_latency_samples as u64 * 1_000_000_000 / self.sample_rate as u64 / 4,
+        self.min_latency_samples() as u64 * 1_000_000_000 / self.sample_rate as u64 / 4,
       ))
+  }
+  /// The lowest latency in use: flows' may be lower than the configured one, if it was set by a controller.
+  fn min_latency_samples(&self) -> usize {
+    self
+      .sockets
+      .iter()
+      .flatten()
+      .map(|sd| sd.latency_samples)
+      .fold(self.default_latency_samples, usize::min)
   }
   #[inline(always)]
   fn receive(
@@ -406,6 +415,8 @@ impl<P: ProxyToSamplesBuffer> FlowsReceiverInternal<P> {
                 .unwrap();
               let previous = std::mem::replace(&mut self.sockets[index], Some(socket));
               debug_assert!(previous.is_none());
+              closing_samples_interval = self.closing_samples_interval();
+              closing_ahead_samples = closing_ahead(closing_samples_interval, self.sample_rate);
             }
             Command::RemoveSocket { index } => {
               self.poll.registry().deregister(&mut self.sockets[index].as_mut().unwrap().socket).unwrap();
@@ -864,6 +875,63 @@ mod tests {
     rx.shutdown().await;
     rx_thread.join().unwrap();
     assert_eq!(left, 0, "{left} samples of the last audio left in the buffer");
+  }
+
+  /// Missing samples are closed with silence less than the flow's latency ahead, also if that is lower than the
+  /// configured one (set by a controller): further on, packets are still to be written.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn silence_stays_within_a_low_latency_flow() {
+    use crate::device_server::settings::Settings;
+    use crate::device_server::AtomicSample;
+    use crate::ring_buffer::{shared_from_external, ExternalBufferParameters, PositionReportDestination};
+    use crate::util::real_time_box_channel;
+    use std::collections::BTreeMap;
+
+    const LATENCY: usize = 48; // 1 ms; 10 ms are configured
+    let mut config = BTreeMap::new();
+    config.insert("SAMPLE_RATE".to_string(), "48000".to_string());
+    config.insert("RX_LATENCY_NS".to_string(), "10000000".to_string());
+    let mut settings =
+      Settings::new("flows_rx_low", "flows_rx_low", Some(std::net::Ipv4Addr::LOCALHOST), &config);
+    settings.make_rx_channels(1);
+    let overlay = ClockOverlay::monotonic();
+    let (clock_tx, clock_rx) = real_time_box_channel::channel(Box::new(None));
+    clock_tx.send(Box::new(Some(overlay)));
+    let (rx, rx_thread) = FlowsReceiver::start(
+      Arc::new(settings.self_info.clone()),
+      clock_rx,
+      Instant::now(),
+      StreamAnchor::new_started(0),
+      Arc::new(AtomicUsize::new(usize::MAX)),
+      None,
+    );
+    let buffer: Vec<AtomicSample> = (0..4096).map(|_| AtomicSample::new(0)).collect();
+    let valid = crate::ring_buffer::BuffersValid::new(true);
+    let closed = Arc::new(vec![AtomicUsize::new(0)]);
+    let report = PositionReportDestination::new(closed.clone(), 0);
+    let params =
+      unsafe { ExternalBufferParameters::new(buffer.as_ptr(), buffer.len(), 1, valid, Some(report)) };
+    let ring = shared_from_external(&params, 0);
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    rx.add_socket(0, UdpSocket::from_std(socket), false, 3, 1, LATENCY, Arc::new(AtomicUsize::new(0))).await;
+    rx.connect_channel(0, 0, 0, RBInput::new(ring.clone(), 100)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut clock = MediaClock::new(false);
+    clock.update_overlay(overlay);
+    let mut max_ahead = ClockDiff::MIN;
+    let until = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < until {
+      let closed = closed[0].load(Ordering::Acquire);
+      // read after `closed`, so a pause in between can't make it look further ahead
+      let now = clock.wrapping_now_in_timebase(48000).unwrap();
+      max_ahead = max_ahead.max(wrapped_diff(closed, now));
+    }
+    rx.shutdown().await;
+    rx_thread.join().unwrap();
+    assert!(max_ahead <= LATENCY as ClockDiff, "closed {max_ahead} samples ahead");
+    assert!(max_ahead > 0, "nothing closed ahead: {max_ahead}");
   }
 
   /// Packets dropped because they arrived after their playout time are counted per flow, once per packet.
