@@ -184,6 +184,8 @@ struct Follower {
 /// leader's Delay_Resp, in either order.
 struct PendingDelayReq {
   sequence_id: u16,
+  /// local time when sending it started, in case its copy is read late
+  started: i64,
   sent: Option<i64>,
   receipt: Option<i64>,
 }
@@ -428,8 +430,12 @@ impl Follower {
     let packet = messages::delay_req(self.me, self.delay_req_sequence, &grandmaster);
     let destination = SocketAddrV4::new(self.config.group, self.config.event_port);
     // its send time comes with its looped-back copy
-    self.pending_delay_req =
-      Some(PendingDelayReq { sequence_id: self.delay_req_sequence, sent: None, receipt: None });
+    self.pending_delay_req = Some(PendingDelayReq {
+      sequence_id: self.delay_req_sequence,
+      started: local_now(),
+      sent: None,
+      receipt: None,
+    });
     if let Err(e) = self.send_socket.send_to(&packet, destination) {
       log::warn!("can't send PTP Delay_Req: {e}");
       self.pending_delay_req = None;
@@ -438,10 +444,11 @@ impl Follower {
 
   /// A path delay measurement, once the pending Delay_Req has both its send time and the leader's receipt.
   fn complete_delay_req(&mut self) {
-    if let Some(PendingDelayReq { sent: Some(sent), receipt: Some(receipt), .. }) = self.pending_delay_req
+    if let Some(PendingDelayReq { started, sent: Some(sent), receipt: Some(receipt), .. }) =
+      self.pending_delay_req
     {
       self.pending_delay_req = None;
-      self.servo.add_delay(sent, receipt);
+      self.servo.add_delay(started, sent, receipt);
     }
   }
 
