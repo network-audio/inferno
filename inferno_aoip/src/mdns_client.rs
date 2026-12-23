@@ -322,19 +322,22 @@ impl MdnsClient {
   pub async fn query_bund(&self, full_name: &str) -> Result<AdvertisedBundle, Box<dyn Error>> {
     let fqdn = [full_name, "_netaudio-bund", "_udp", "local"];
     let result = self.query(&fqdn).await?;
-    let parse_int =
-      |key| -> Result<usize, Box<dyn Error>> { Self::parse_int_from_dict(&result.properties, key) };
-    let ip =
-      result.properties.get("a.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
-    let port =
-      result.properties.get("p.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
+    Self::advertised_bundle(&result.properties)
+  }
+
+  /// Builds an `AdvertisedBundle` from a `_netaudio-bund` TXT record. Like in channel records,
+  /// `latency_ns` may be missing (older firmware).
+  fn advertised_bundle(properties: &TxtEntries) -> Result<AdvertisedBundle, Box<dyn Error>> {
+    let parse_int = |key| -> Result<usize, Box<dyn Error>> { Self::parse_int_from_dict(properties, key) };
+    let ip = properties.get("a.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
+    let port = properties.get("p.0").ok_or(Box::new(io::Error::from(io::ErrorKind::NotFound)))?.parse()?;
     let media_addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
     return Ok(AdvertisedBundle {
       tx_channels_per_flow: parse_int("nchan")?,
       tx_bundle_id: parse_int("id")? as u16,
       bits_per_sample: parse_int("enc").or_else(|_| parse_int("en"))? as u32,
       fpp: parse_int("fpp")? as u16,
-      min_rx_latency_ns: parse_int("latency_ns")?,
+      min_rx_latency_ns: Self::parse_optional_int_from_dict(properties, "latency_ns")?.unwrap_or(0),
       media_addr,
     });
   }
@@ -438,6 +441,17 @@ mod advertised_channel_tests {
     assert_eq!(m.bundle_id, 32);
     assert_eq!(m.channel_in_bundle, 3); // the 4th channel of the bundle, zero-based
     assert_eq!(m.tx_hostname, "dev");
+  }
+
+  #[test]
+  fn bundle_record_without_latency() {
+    let mut props =
+      txt(&[("id", "1"), ("enc", "24"), ("nchan", "8"), ("fpp", "16"), ("a.0", "239.255.1.2"), ("p.0", "4321")]);
+    let bundle = MdnsClient::advertised_bundle(&props).unwrap();
+    assert_eq!(bundle.min_rx_latency_ns, 0);
+    assert_eq!(bundle.media_addr, "239.255.1.2:4321".parse().unwrap());
+    props.insert("latency_ns".to_owned(), "1000000".to_owned());
+    assert_eq!(MdnsClient::advertised_bundle(&props).unwrap().min_rx_latency_ns, 1_000_000);
   }
 
   #[test]
