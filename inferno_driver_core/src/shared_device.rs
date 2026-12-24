@@ -9,6 +9,7 @@ use std::{
   collections::BTreeMap,
   sync::{atomic::AtomicUsize, Arc, Mutex, RwLock},
   thread::JoinHandle,
+  time::{Duration, Instant},
 };
 
 use futures_util::FutureExt;
@@ -57,7 +58,7 @@ enum Command {
 
 struct Instance {
   commands_sender: mpsc::Sender<Command>,
-  _thread: JoinHandle<()>,
+  thread: Option<JoinHandle<()>>,
   capturing: bool,
   playing: bool,
   /// set if the device server failed to start (its thread then ends)
@@ -75,8 +76,13 @@ impl Instance {
   }
 }
 
+/// How long a new instance of a device waits for the previous one's shutdown.
+const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
+
 lazy_static! {
   static ref INSTANCES: RwLock<BTreeMap<DeviceId, Arc<Mutex<Instance>>>> = RwLock::new(BTreeMap::new());
+  /// The threads of devices told to shut down: they may still hold their ports.
+  static ref CLOSING: Mutex<BTreeMap<DeviceId, JoinHandle<()>>> = Default::default();
 }
 
 /// The settings of a device that the streams sharing it (same device ID in one process) should agree on.
@@ -239,12 +245,22 @@ impl SharedDevice {
         let start_error: Arc<Mutex<Option<String>>> = Default::default();
         let thread_settings = settings.clone();
         let thread_start_error = start_error.clone();
+        let previous = CLOSING.lock().unwrap().remove(&id);
         let thread = run_future_in_new_thread("Inferno main", move || {
+          // the same device closed just before: once its ports are free, rather than on other ones
+          let closing = Instant::now();
+          while previous.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            if closing.elapsed() > CLOSING_TIMEOUT {
+              warn!("the device's previous instance is still shutting down, not waiting any longer");
+              break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+          }
           run_device(thread_settings, clock_source, commands_rx, thread_start_error).boxed_local()
         });
         Arc::new(Mutex::new(Instance {
           commands_sender,
-          _thread: thread,
+          thread: Some(thread),
           capturing: false,
           playing: false,
           start_error,
@@ -344,6 +360,9 @@ impl SharedDevice {
     if !instance.capturing && !instance.playing {
       if let Err(e) = instance.commands_sender.blocking_send(Command::Shutdown) {
         error!("BUG: send shutdown via channel failed: {e:?}");
+      }
+      if let Some(thread) = instance.thread.take() {
+        CLOSING.lock().unwrap().insert(*id, thread);
       }
       instances.remove(id);
     }

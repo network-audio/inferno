@@ -346,6 +346,9 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
       if let Some(now) = now_opt {
         break now;
       } else {
+        if self.commands_receiver.is_closed() {
+          return; // stopped before the clock came
+        }
         if std::time::Instant::now() >= next_complaint {
           error!("clock unavailable, can't transmit. is the PTP daemon running? (@init)");
           next_complaint += Duration::from_secs(1);
