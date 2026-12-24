@@ -335,7 +335,7 @@ pub async fn run_server(
                 let receiver_socket_descriptor_offset = bytes.get_wpos().try_into().unwrap();
                 bytes.write_bytes(
                   DestinationSocketDescriptor {
-                    unknown1_8002: 0x8002,
+                    length_and_family: SOCKET_DESCRIPTOR_IPV4,
                     port: flow_info.dst_port,
                     addr: flow_info.dst_addr.octets(),
                   }
@@ -535,7 +535,7 @@ pub async fn run_server(
                   let receiver_socket_descriptor_offset = bytes.get_wpos().try_into().unwrap();
                   bytes.write_bytes(
                     DestinationSocketDescriptor {
-                      unknown1_8002: 0x8002,
+                      length_and_family: SOCKET_DESCRIPTOR_IPV4,
                       port: flow_info.rx_port,
                       addr: self_info.ip_address.octets(),
                     }
