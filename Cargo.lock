@@ -975,6 +975,7 @@ dependencies = [
  "inferno_driver_core",
  "inferno_soundcard_shm",
  "libc",
+ "local-ip-address",
  "log",
  "serde",
  "serde_json",
