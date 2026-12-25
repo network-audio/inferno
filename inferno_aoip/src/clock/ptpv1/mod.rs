@@ -25,7 +25,7 @@ use futures::future::BoxFuture;
 use tokio::sync::watch;
 
 use super::{ClockOverlay, ClockSource, MONOTONIC_CLOCK_ID};
-use crate::net_utils::multicast_receiver;
+use crate::net_utils::{multicast_receiver, set_dscp, DSCP_PTP};
 
 pub mod messages;
 mod rx_timestamp;
@@ -486,6 +486,7 @@ impl Ptpv1ClockSource {
       socket.set_multicast_loop_v4(true)?;
       UdpSocket::from(socket)
     };
+    set_dscp(&send_socket, DSCP_PTP);
     // distinguishes followers on one host, which share the interface's MAC address
     let me = PortId { uuid: config.uuid, port: 0x8000 | (rand::random::<u16>() & 0x7fff) };
 
