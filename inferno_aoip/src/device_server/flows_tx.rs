@@ -25,7 +25,7 @@ use crate::util::thread::run_future_in_new_thread;
 use crate::{
   common::Sample,
   media_clock::{ClockOverlay, MediaClock},
-  net_utils::MTU,
+  net_utils::{set_dscp, DSCP_AUDIO, MTU},
   protocol::flows_control::FlowHandle,
 };
 use crate::{common::*, device_info::DeviceInfo};
@@ -793,6 +793,7 @@ impl FlowsTransmitter {
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(self.self_info.ip_address), 0))?;
         socket.connect(dst_addr)?;
         socket.set_nonblocking(true)?;
+        set_dscp(&socket, DSCP_AUDIO);
         //socket.set_read_timeout(Some(Duration::from_micros(1)))?;
 
         self

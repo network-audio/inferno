@@ -139,6 +139,8 @@ Inferno devices appear on the network like any Dante device: route their channel
 ## Networking
 **Firewall:** allow incoming UDP 4440, 8800, 4455 and 8700 (or `ALT_PORT` to `ALT_PORT+3`), 5353 (mDNS), 4321 (multicast audio), 319 and 320 (PTP), and audio flows from transmitters (their ports are chosen by the operating system, so can't be known beforehand).
 
+**Priority (QoS):** audio and the built-in PTPv1 clock's packets carry the DSCP marks Dante devices use (46 for audio, 56 for PTP), so switches configured for Dante favour them. Windows 10 and Server 2022 send them unmarked (Windows 11 24H2 doesn't). There, add a policy as administrator, for each program that uses Inferno, e.g. for the sound cards: `New-NetQosPolicy -Name Inferno -AppPathNameMatchCondition inferno_soundcard.exe -IPProtocolMatchCondition UDP -DSCPAction 46 -NetworkProfile All` (it marks PTP with 46 too).
+
 **IPv4 and IPv6:** Dante devices use IPv4 only, and so does Inferno (Dante's protocols carry IPv4 addresses). It works on dual-stack hosts and networks: IPv6 is ignored. Without `BIND_IP`, it uses the address of the IPv4 default route or, if there is none (e.g. a Dante network without a gateway, internet over IPv6 only), an IPv4 address of an interface, link-local 169.254.x.x addresses last; with several interfaces to choose from, set `BIND_IP`.
 
 ## Cross compiling
