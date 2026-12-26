@@ -28,6 +28,8 @@
   .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); }
   label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
   input, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 100%; }
+  input[type=checkbox] { width: auto; margin: 10px 0 0; }
+  body.Mac .volume { display: none; }
   textarea { font-family: ui-monospace, Consolas, monospace; font-size: 13px; min-height: 72px; }
   table { width: 100%; border-collapse: collapse; }
   th { text-align: left; font-size: 13px; font-weight: 500; color: var(--muted); padding: 0 8px 6px 0; }
@@ -49,7 +51,7 @@
   }
 </style>
 </head>
-<body>
+<body class="{{OS}}">
 <main>
   <h1>Inferno Sound Cards</h1>
   <p class="lead">{{OS}} sound devices on the Dante network. Route their channels with Dante Controller or <a href="https://netaudio.app/" target="_blank" rel="noopener">NetAudio</a>.</p>
@@ -61,11 +63,12 @@
   <section>
     <h2>Sound cards</h2>
     <table>
-      <thead><tr><th>Name</th><th>Playback</th><th>Recording</th><th>Dante channels</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Playback</th><th>Recording</th><th class="volume">Volume controls</th><th>Dante channels</th><th></th></tr></thead>
       <tbody id="cards"></tbody>
     </table>
     <div class="actions" style="margin-top: 10px"><button id="add">Add a sound card</button></div>
     <p class="note">Playback channels are what {{OS}} plays to the card: they're transmitted. Recording channels are received, for {{OS}} to record.</p>
+    <p class="note volume">With volume controls, Inferno applies Windows' volume to what it transmits: applications recording the card's output get it at full level, and applications in exclusive mode follow the volume too. Windows sees a new output when you change this, at full volume: turn it down before you select it.</p>
     <p class="note warn" id="limit" hidden>Most Windows apps (shared mode) can only open up to 32 channels of a device. Larger cards work with apps that open them in exclusive mode; split them into several cards for the others.</p>
   </section>
 
@@ -94,11 +97,13 @@ function cardRow(card) {
   tr.innerHTML = `<td class="name"><input aria-label="Name" class="card-name"></td>
     <td class="num"><input aria-label="Playback channels" class="card-playback" type="number" min="0" max="128"></td>
     <td class="num"><input aria-label="Recording channels" class="card-capture" type="number" min="0" max="128"></td>
+    <td class="volume"><input aria-label="Volume controls" class="card-volume" type="checkbox"></td>
     <td class="dante"></td>
     <td><button class="remove" title="Remove" aria-label="Remove">✕</button></td>`;
   tr.querySelector(".card-name").value = card.name;
   tr.querySelector(".card-playback").value = card.playback_channels;
   tr.querySelector(".card-capture").value = card.capture_channels;
+  tr.querySelector(".card-volume").checked = Boolean(card.volume_controls);
   tr.querySelector(".remove").onclick = () => { tr.remove(); updateLimit(); };
   tr.querySelectorAll("input").forEach((i) => i.oninput = updateLimit);
   return tr;
@@ -109,6 +114,7 @@ function readCards() {
     name: tr.querySelector(".card-name").value,
     playback_channels: Number(tr.querySelector(".card-playback").value) || 0,
     capture_channels: Number(tr.querySelector(".card-capture").value) || 0,
+    volume_controls: tr.querySelector(".card-volume").checked,
   }));
 }
 
@@ -174,7 +180,7 @@ async function save() {
 
 $("add").onclick = () => {
   const n = $("cards").querySelectorAll("tr").length + 1;
-  $("cards").append(cardRow({ name: `Inferno ${n}`, playback_channels: 2, capture_channels: 2 }));
+  $("cards").append(cardRow({ name: `Inferno ${n}`, playback_channels: 2, capture_channels: 2, volume_controls: false }));
 };
 $("save").onclick = save;
 fetch("/api/config").then((r) => r.json()).then(show).then(refreshStatus);

@@ -23,6 +23,7 @@ Download the installer for your architecture from the [releases page](https://gi
 Click the tray icon, or open `http://127.0.0.1:47800/`. Changes apply right away: the cards restart. They also restart by themselves when the computer has lost its network address (a cable pulled, a switch or adapter restarted) and has it again, or another one.
 
 - **Sound cards:** a name, playback channels and recording channels for each, up to 128 each at 44.1 or 48 kHz, 64 at 88.2 or 96 kHz.
+- **Volume controls** (off by default): Windows sends its volume and mute to the card instead of applying them itself, and Inferno applies them to what it transmits, bit-exact at full volume. Applications capturing the card's output (loopback) then get it at full level whatever the volume, and applications in exclusive mode follow the volume too. Up to 61 playback channels. Windows remembers whether an output has them, so the card is a new output when you change this: select it again where you had. It starts at full volume, and Windows remembers its volume from then on.
 - **Playback margin** (1 to 100 ms): raise it if the log warns that playback arrived late, at the cost of as much latency.
 - **Name** on the Dante network, and further [settings](../README.md#settings) as `KEY=VALUE` lines, e.g. `BIND_IP` for the network interface or `RX_LATENCY_NS`. The channel counts are the cards'. The sound cards run at the network's sample rate (`SAMPLE_RATE`, 48 kHz by default; 44.1 kHz works too): Windows converts other rates for shared-mode applications.
 

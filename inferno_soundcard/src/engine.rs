@@ -14,12 +14,18 @@
 //!   cycle): it's written to the playback rings a margin later than its frames
 //!   (`Config::playback_margin_ms`), so that it's there when the transmitter reads them (as they're due)
 //!
+//! A card with volume controls of its own (always on macOS, `CardConfig::volume_controls` on Windows) plays at its
+//! volume as it's written to the rings.
+//!
 //! On Windows, the USB/IP server completes the cards' transfers by the media clock (`EngineClock`); on macOS
 //! the plug-in tells Core Audio when the frames are due, from the clock the engine publishes in the region.
 
 use std::{
   ops::Range,
-  sync::{atomic::Ordering, Arc, Mutex},
+  sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc, Mutex,
+  },
   time::Instant,
 };
 
@@ -36,7 +42,7 @@ use inferno_soundcard_shm::{
   Overlay, Region, RegionCard, RegionParams, State,
 };
 use log::{info, warn};
-use usbip_audio::uac2::Uac2Streams;
+use usbip_audio::uac2::{Uac2Streams, Volume};
 
 // the rings are 32-bit atomics, whichever type each side calls them
 const _: () = assert!(size_of::<AtomicSample>() == size_of::<std::sync::atomic::AtomicI32>());
@@ -131,6 +137,8 @@ pub struct CardStreams {
   shared: Arc<Shared>,
   playback: Range<usize>,
   capture: Range<usize>,
+  /// What playback is multiplied by, f32 bits: the volume Windows set, 1 without volume controls
+  gain: AtomicU32,
 }
 
 impl Uac2Streams for CardStreams {
@@ -143,11 +151,13 @@ impl Uac2Streams for CardStreams {
     let header = region.header();
     let start = frame as usize + header.playback_lead as usize;
     let frames = samples.len() / channels;
+    let gain = f32::from_bits(self.gain.load(Ordering::Relaxed)) as f64; // at 1, samples are unchanged
     let mut dropped = false;
     for (i, ch) in self.playback.clone().enumerate() {
       let written = &region.playback_written()[ch];
-      dropped |=
-        !write_playback(region.playback_ring(ch), written, start, frames, |f| samples[f * channels + i]);
+      dropped |= !write_playback(region.playback_ring(ch), written, start, frames, |f| {
+        (samples[f * channels + i] as f64 * gain) as i32
+      });
     }
     if dropped {
       warn!("playback {frames} frames from position {start} far behind what's been played: dropped");
@@ -191,6 +201,10 @@ impl Uac2Streams for CardStreams {
         samples[f * channels + i] = *s;
       }
     }
+  }
+
+  fn volume(&self, volume: Volume) {
+    self.gain.store(volume.gain().to_bits(), Ordering::Relaxed);
   }
 }
 
@@ -383,6 +397,7 @@ impl Engine {
           shared: shared.clone(),
           playback: tx..tx + card.playback_channels,
           capture: rx..rx + card.capture_channels,
+          gain: AtomicU32::new(1f32.to_bits()),
         };
         (rx, tx) = (rx + card.capture_channels, tx + card.playback_channels);
         streams
@@ -437,7 +452,7 @@ mod tests {
     };
     let region = Arc::new(Region::heap(&cards, params).unwrap());
     let shared = Arc::new(Shared { region, clock: Arc::new(EngineClock::new(&source, 48000, 0)) });
-    CardStreams { shared, playback: 0..channels, capture: 0..0 }
+    CardStreams { shared, playback: 0..channels, capture: 0..0, gain: AtomicU32::new(1f32.to_bits()) }
   }
 
   #[test]
@@ -457,5 +472,28 @@ mod tests {
     assert!((end..1148 + LEAD).all(|p| at(p) == 0), "the gap is silence");
     assert_eq!(at(1148 + LEAD), 2);
     assert_eq!(written.load(Ordering::Relaxed), 1148 + LEAD + 48);
+  }
+
+  #[test]
+  fn playback_at_the_volume_windows_set() {
+    let card = card(2);
+    let region = card.shared.region.clone();
+    let samples = [i32::MAX, i32::MIN, 0x123456 << 8, -(1 << 8)];
+    let mut start = 1000;
+    let mut played = |volume: Option<Volume>| {
+      volume.into_iter().for_each(|v| card.volume(v));
+      card.playback(start as u64, &samples);
+      let at = |ch: usize, p: usize| region.playback_ring(ch)[p + LEAD].load(Ordering::Relaxed);
+      let transmitted = [at(0, start), at(1, start), at(0, start + 1), at(1, start + 1)];
+      start += 2;
+      transmitted
+    };
+    assert_eq!(played(None), samples);
+    let half = played(Some(Volume { db: -6.0206, muted: false }));
+    for (s, h) in samples.iter().zip(half) {
+      assert!((*s as f64 / 2.0 - h as f64).abs() < 200.0, "{s:#x} at half the level: {h:#x}");
+    }
+    assert_eq!(played(Some(Volume { db: -6.0, muted: true })), [0; 4], "muted");
+    assert_eq!(played(Some(Volume { db: 0.0, muted: false })), samples, "bit-exact at full volume");
   }
 }

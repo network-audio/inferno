@@ -2112,7 +2112,7 @@ dependencies = [
 [[package]]
 name = "usbip-audio"
 version = "0.1.0"
-source = "git+https://github.com/network-audio/usbip-audio?rev=58032ab0664ffec1d0c178f40a3a69359c21f597#58032ab0664ffec1d0c178f40a3a69359c21f597"
+source = "git+https://github.com/network-audio/usbip-audio?rev=8708f82f9103e00673873185c7667588203c72c0#8708f82f9103e00673873185c7667588203c72c0"
 dependencies = [
  "windows-sys 0.59.0",
 ]

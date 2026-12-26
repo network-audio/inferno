@@ -42,11 +42,17 @@ pub struct CardConfig {
   pub playback_channels: u16,
   /// Channels Windows records from the card: received from the Dante network
   pub capture_channels: u16,
+  /// Windows: whether the card has volume and mute controls for playback, applied to what's transmitted. Windows
+  /// then leaves the audio at full level for applications capturing the card's output, and applications in
+  /// exclusive mode follow the volume too. (On macOS the cards always have them.)
+  // not saved unless it's on: versions without it refuse a configuration that has it
+  #[serde(skip_serializing_if = "std::ops::Not::not")]
+  pub volume_controls: bool,
 }
 
 impl Default for CardConfig {
   fn default() -> Self {
-    Self { name: "Inferno".into(), playback_channels: 2, capture_channels: 2 }
+    Self { name: "Inferno".into(), playback_channels: 2, capture_channels: 2, volume_controls: false }
   }
 }
 
@@ -192,19 +198,23 @@ pub fn card_uac2_config(
   device_id: &str,
   sample_rate: u32,
 ) -> Uac2Config {
+  let playback_volume = card.volume_controls && card.playback_channels > 0;
+  // Windows remembers whether an output has volume controls: with them, the card is another one
+  let suffix = if playback_volume { "-volume" } else { "" };
   Uac2Config {
     vendor_id: VENDOR_ID,
     product_id: PRODUCT_ID,
     bcd_device: 0x0100,
     manufacturer: "Inferno".into(),
     product: card.name.trim().into(),
-    serial: card_uid(device_id, index),
+    serial: card_uid(device_id, index) + suffix,
     sample_rate,
     playback_channels: card.playback_channels,
     capture_channels: card.capture_channels,
     playback_name: None,
     capture_name: None,
     capture_connector: false,
+    playback_volume,
   }
 }
 
@@ -258,11 +268,26 @@ mod tests {
   }
 
   #[test]
+  fn volume_controls_are_optional() {
+    let config = |json: &str| serde_json::from_str::<Config>(json).unwrap();
+    let device = |json: &str| card_uac2_config(&config(json).cards[0], 0, "0011", 48000);
+    let plain = device(r#"{"cards": [{"name": "A"}]}"#);
+    assert_eq!((plain.playback_volume, plain.serial.as_str()), (false, "0011-1"), "as it was");
+    let saved = serde_json::to_string(&Config::default()).unwrap();
+    assert!(!saved.contains("volume"), "older versions can read it");
+    let controlled = device(r#"{"cards": [{"name": "A", "volume_controls": true}]}"#);
+    assert_eq!((controlled.playback_volume, controlled.serial.as_str()), (true, "0011-1-volume"));
+    let input = device(r#"{"cards": [{"name": "A", "volume_controls": true, "playback_channels": 0}]}"#);
+    assert_eq!((input.playback_volume, input.serial.as_str()), (false, "0011-1"), "nothing to control");
+  }
+
+  #[test]
   fn invalid_configurations() {
     let card = |name: &str, playback, capture| CardConfig {
       name: name.into(),
       playback_channels: playback,
       capture_channels: capture,
+      ..CardConfig::default()
     };
     let with = |cards| Config { cards, ..Config::default() };
     assert!(with(vec![]).validate().is_err());
@@ -280,6 +305,10 @@ mod tests {
     too_fast.cards = vec![card("A", 128, 0)];
     // USB's bandwidth (Windows)
     assert_eq!(too_fast.validate().is_ok(), cfg!(target_os = "macos"), "128 channels at 96 kHz");
+    let mut with_volume = with(vec![card("A", 64, 0)]);
+    with_volume.cards[0].volume_controls = true;
+    // the descriptor's size (Windows)
+    assert_eq!(with_volume.validate().is_ok(), cfg!(target_os = "macos"), "64 channels with controls");
     let many = (0..=MAX_CARDS).map(|i| card(&format!("{i}"), 2, 2)).collect();
     assert!(with(many).validate().is_err(), "too many cards");
     let unknown =
