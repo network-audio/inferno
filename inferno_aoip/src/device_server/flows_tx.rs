@@ -969,7 +969,8 @@ mod tests {
   /// A flow due since 100 samples, and what it sends to.
   fn flow() -> (Flow, UdpSocket) {
     let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-    receiver.set_nonblocking(true).unwrap();
+    // Loopback delivery can lag the successful send on macOS.
+    receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let flow = Flow {
       socket: UdpSocket::bind("127.0.0.1:0").unwrap(), // not connected: sending fails
       channel_indices: vec![None],
