@@ -25,7 +25,7 @@ use crate::util::thread::run_future_in_new_thread;
 use crate::{
   common::Sample,
   media_clock::{ClockOverlay, MediaClock},
-  net_utils::MTU,
+  net_utils::{set_dscp, DSCP_AUDIO, MTU},
   protocol::flows_control::FlowHandle,
 };
 use crate::{common::*, device_info::DeviceInfo};
@@ -58,12 +58,48 @@ struct Flow {
   bytes_per_sample: usize,
   expires: Option<Clock>,
   expired: Arc<AtomicBool>,
+  /// failed sends in a row
+  failures: u32,
+  /// when to try again after a failed send
+  retry_at: Option<LongClock>,
 }
 
 impl Flow {
   fn bootstrap_next_ts(&mut self, now: LongClock) {
     let remainder = now % (self.fpp as LongClock);
     self.next_ts = now.wrapping_add(self.fpp as LongClock - remainder);
+    self.retry_at = None;
+  }
+  /// When the TX thread must handle the flow next.
+  fn due(&self) -> LongClock {
+    self.retry_at.unwrap_or(self.next_ts)
+  }
+  /// Sends the packet of `next_ts`, and goes on to the next one if that worked. Otherwise the same packet is due
+  /// again a packet later (until it's too old): the network may be gone, for long, and meanwhile the TX thread
+  /// must neither spin nor hold up the other flows, the keepalives' timeout and the commands.
+  fn send(&mut self, packet: &[u8], now: LongClock) {
+    match self.socket.send(packet) {
+      Ok(written) if written == packet.len() => {
+        if self.failures > 0 {
+          info!(
+            "sending to {:?} works again after {} failures",
+            self.socket.peer_addr().ok(),
+            self.failures
+          );
+          self.failures = 0;
+        }
+        self.next_ts = self.next_ts.wrapping_add(self.fpp as LongClock);
+        self.retry_at = None;
+      }
+      result => {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures.is_power_of_two() {
+          let peer = self.socket.peer_addr().ok();
+          warn!("can't send to {peer:?} ({} times in a row): {result:?}", self.failures);
+        }
+        self.retry_at = Some(now.wrapping_add(self.fpp as LongClock));
+      }
+    }
   }
   fn keep_alive(&mut self, now: Clock, sample_rate: u32) {
     self.expires.as_mut().map(|expires| {
@@ -184,7 +220,10 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
       let stride = channels_in_flow * flow.bytes_per_sample;
       let lag = wrapped_diff(now as Clock, flow.next_ts as Clock);
       if lag > max_lag_samples as ClockDiff {
-        error!("tx lag of {} samples detected, or media clock jumped, dropout occurs!", lag);
+        // (failed sends have been reported)
+        if flow.failures == 0 {
+          error!("tx lag of {} samples detected, or media clock jumped, dropout occurs!", lag);
+        }
         flow.bootstrap_next_ts(now);
       }
       if lag < -(DISCONTINUITY_THRESHOLD_SAMPLES as ClockDiff) {
@@ -192,7 +231,7 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
         flow.bootstrap_next_ts(now);
       }
       pbuff[9..9 + stride * flow.fpp].fill(0);
-      while wrapped_diff(now as Clock, flow.next_ts as Clock) >= 0 {
+      while wrapped_diff(now as Clock, flow.due() as Clock) >= 0 {
         pbuff[0] = 2u8; // ???
         let packet_ts = flow.next_ts.wrapping_add_signed(self.clock_offset_samples) /* .wrapping_sub(flow.fpp) */; // ???
         let seconds = packet_ts / (sample_rate as LongClock);
@@ -254,15 +293,7 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
           }
         }
         let to_send = 9 + stride * flow.fpp;
-        if let Ok(written) = flow.socket.send(&pbuff[0..to_send]) {
-          if written == to_send {
-            flow.next_ts = flow.next_ts.wrapping_add(flow.fpp.try_into().unwrap());
-          } else {
-            warn!("written {written}, should have {to_send}");
-          }
-        } else {
-          warn!("send returned error");
-        }
+        flow.send(&pbuff[0..to_send], now);
         iterations += 1;
         // catching up is bounded (by `now`, and `max_lag_samples` above): let other threads run meanwhile, but
         // don't stop, the packets due are needed, and the other flows' too
@@ -315,6 +346,9 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
       if let Some(now) = now_opt {
         break now;
       } else {
+        if self.commands_receiver.is_closed() {
+          return; // stopped before the clock came
+        }
         if std::time::Instant::now() >= next_complaint {
           error!("clock unavailable, can't transmit. is the PTP daemon running? (@init)");
           next_complaint += Duration::from_secs(1);
@@ -330,16 +364,19 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
       warn!("unable to set realtime priority of flows TX thread ({e:?}), expect dropouts. See README: Audio stability tips");
     }
     loop {
-      let min_next_ts = self
-        .flows
-        .iter()
-        .filter_map(|opt| opt.as_ref())
-        .filter(|flow| !flow.expired.load(Ordering::Relaxed))
-        .map(|&ref flow| flow.next_ts as Clock)
-        .min_by(|&a, &b| wrapped_diff(a, b).cmp(&0));
+      let earliest = |ts: fn(&Flow) -> LongClock| {
+        self
+          .flows
+          .iter()
+          .filter_map(|opt| opt.as_ref())
+          .filter(|flow| !flow.expired.load(Ordering::Relaxed))
+          .map(|flow| ts(flow) as Clock)
+          .min_by(|&a, &b| wrapped_diff(a, b).cmp(&0))
+      };
+      let min_next_ts = earliest(|flow| flow.next_ts);
 
       let sleep_until =
-        [min_next_ts, if self.on_transfer.is_some() { Some(next_on_transfer) } else { None }]
+        [earliest(Flow::due), if self.on_transfer.is_some() { Some(next_on_transfer) } else { None }]
           .into_iter()
           .filter_map(|opt| opt)
           .min_by(|&a, &b| wrapped_diff(a as Clock, b as Clock).cmp(&0));
@@ -451,6 +488,8 @@ impl<P: ProxyToSamplesBuffer + 'static> FlowsTransmitterInternal<P> {
             bytes_per_sample,
             expires: if needs_keepalives { Some(0) } else { None },
             expired,
+            failures: 0,
+            retry_at: None,
           };
           if let Some(now) = self.now() {
             flow.bootstrap_next_ts(now);
@@ -754,6 +793,7 @@ impl FlowsTransmitter {
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(self.self_info.ip_address), 0))?;
         socket.connect(dst_addr)?;
         socket.set_nonblocking(true)?;
+        set_dscp(&socket, DSCP_AUDIO);
         //socket.set_read_timeout(Some(Duration::from_micros(1)))?;
 
         self
@@ -925,6 +965,69 @@ fn samples_before_start(position: usize, fpp: usize, max_lag_samples: usize) -> 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A flow due since 100 samples, and what it sends to.
+  fn flow() -> (Flow, UdpSocket) {
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Loopback delivery can lag the successful send on macOS.
+    receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let flow = Flow {
+      socket: UdpSocket::bind("127.0.0.1:0").unwrap(), // not connected: sending fails
+      channel_indices: vec![None],
+      next_ts: 960,
+      fpp: 32,
+      bytes_per_sample: 3,
+      expires: Some(0),
+      expired: Default::default(),
+      failures: 0,
+      retry_at: None,
+    };
+    (flow, receiver)
+  }
+
+  #[test]
+  fn a_failed_send_is_tried_again_a_packet_later() {
+    let (mut flow, receiver) = flow();
+    flow.send(&[1; 105], 1060);
+    assert_eq!((flow.next_ts, flow.due(), flow.failures), (960, 1060 + 32, 1));
+    flow.send(&[1; 105], 1092);
+    assert_eq!((flow.next_ts, flow.due(), flow.failures), (960, 1092 + 32, 2));
+
+    flow.socket.connect(receiver.local_addr().unwrap()).unwrap(); // the network is back
+    flow.send(&[1; 105], 1124);
+    assert_eq!((flow.next_ts, flow.due(), flow.failures), (992, 992, 0));
+    assert_eq!(receiver.recv(&mut [0; 200]).unwrap(), 105);
+  }
+
+  #[test]
+  fn a_flow_whose_sends_fail_still_expires() {
+    let (flow, _receiver) = flow();
+    flow.socket.set_nonblocking(true).unwrap();
+    let expired = flow.expired.clone();
+    let (_commands, commands_receiver) = mpsc::channel(1);
+    let (_clock, clock_recv) = crate::util::real_time_box_channel::channel(Box::new(None));
+    let mut transmitter =
+      FlowsTransmitterInternal::<crate::ring_buffer::OwnedBuffer<atomic::Atomic<Sample>>> {
+        commands_receiver,
+        clock_recv,
+        sample_rate: 48000,
+        flows: vec![Some(flow)],
+        clock: MediaClock::new(false),
+        channels_sources: vec![],
+        send_latency_samples: 0,
+        clock_offset_samples: 0,
+        max_lag_samples: 240,
+        timestamp_shift: 0,
+        tx_source_bit_depth: 24,
+        current_timestamp: Default::default(),
+        on_transfer: None,
+        anchor: StreamAnchor::new_started(0),
+        start_time: None,
+      };
+    // returns, rather than trying for ever
+    transmitter.transmit(&mut SmallRng::seed_from_u64(0), 1060, true);
+    assert!(expired.load(Ordering::Relaxed));
+  }
 
   #[test]
   fn packet_partly_before_the_start() {

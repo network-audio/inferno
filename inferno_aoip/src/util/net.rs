@@ -1,4 +1,4 @@
-use log::{error, info};
+use log::{error, info, warn};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use tokio::{net::UdpSocket, select, sync::broadcast::Receiver};
@@ -104,6 +104,37 @@ pub fn create_mio_udp_socket(self_ip: Ipv4Addr) -> std::io::Result<(mio::net::Ud
   let socket = mio::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(self_ip), 0))?;
   let port = socket.local_addr()?.port();
   return Ok((socket, port));
+}
+
+/// DSCP priority marks as Dante devices use them, for switches that favour marked packets: EF for audio,
+/// CS7 for PTP's time-critical messages.
+pub const DSCP_AUDIO: u32 = 46;
+pub const DSCP_PTP: u32 = 56;
+
+/// Marks the packets sent from `socket` with priority `dscp`. Without the mark they're sent just the same, so
+/// failing to set it isn't an error. Windows 11 24H2 applies the mark. Windows 10 and Server 2022 accept it, but
+/// send the packets unmarked: only a policy can mark them there (see README, Networking).
+pub fn set_dscp(socket: &std::net::UdpSocket, dscp: u32) {
+  // the upper 6 bits of the byte that was once the type of service
+  let set = |dscp: u32| socket2::SockRef::from(socket).set_tos_v4(dscp << 2);
+  // Windows 11 lets only administrators use CS7: EF is the next best
+  if let Err(e) = set(dscp).or_else(|_| set(DSCP_AUDIO)) {
+    warn!("can't mark packets with DSCP {dscp}: {e}");
+  }
+}
+
+#[cfg(test)]
+mod dscp_tests {
+  use super::*;
+
+  /// The clock's mark, or the next best, also without administrator rights.
+  #[test]
+  fn clock_packets_are_marked_by_any_user() {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    set_dscp(&socket, DSCP_PTP);
+    let dscp = socket2::SockRef::from(&socket).tos_v4().unwrap() >> 2;
+    assert!([DSCP_PTP, DSCP_AUDIO].contains(&dscp), "sent with {dscp}");
+  }
 }
 
 /// A non-blocking socket receiving multicast group `group` on the interface with address `interface_ip`.

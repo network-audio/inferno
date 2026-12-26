@@ -135,7 +135,7 @@ async fn plays_and_records_through_usbip() {
 async fn plays_and_records_at(rate: u32, run: u16) {
   let devices = Loopback::start("soundcard_test", rate, run).await;
   let server = Server::start(0, devices.clock.clone()).unwrap();
-  let card = CardConfig { name: "Test card".into(), playback_channels: 2, capture_channels: 2 };
+  let card = CardConfig { name: "Test card".into(), ..CardConfig::default() };
   let streams = devices.engine.card_streams().pop().unwrap();
   server
     .add("1-1", Arc::new(Uac2Device::new(card_uac2_config(&card, 0, "test", rate), streams).unwrap()));
