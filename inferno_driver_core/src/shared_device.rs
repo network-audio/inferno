@@ -362,7 +362,9 @@ impl SharedDevice {
         error!("BUG: send shutdown via channel failed: {e:?}");
       }
       if let Some(thread) = instance.thread.take() {
-        CLOSING.lock().unwrap().insert(*id, thread);
+        let mut closing = CLOSING.lock().unwrap();
+        closing.retain(|_, handle| !handle.is_finished());
+        closing.insert(*id, thread);
       }
       instances.remove(id);
     }

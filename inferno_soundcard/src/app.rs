@@ -102,7 +102,8 @@ fn start(
       Ok(clock) => break clock,
       Err(DeviceError::NoClock(why)) if waiting.elapsed() < CLOCK_TIMEOUT => {
         if network.is_lost() {
-          return Err(Some(Command::Reload)); // the clock can't reach the device's sockets anymore
+          set_state(status, "network lost while waiting for the clock");
+          return Err(None); // let the supervisor wait for a command or retry after a delay
         }
         set_state(status, format!("waiting for the clock: {why}"));
         match commands.recv_timeout(Duration::from_millis(500)) {
