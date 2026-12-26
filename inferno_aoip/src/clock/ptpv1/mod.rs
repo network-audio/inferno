@@ -156,6 +156,28 @@ fn blocking_receiver(group: Ipv4Addr, port: u16, interface: Ipv4Addr) -> std::io
   Ok(socket)
 }
 
+/// A two-step Sync and its Follow_Up. They come in through different sockets, each with its own thread, so the
+/// Follow_Up may well be handled first.
+#[derive(Default)]
+struct PendingSync {
+  /// (sequence ID, local receive time)
+  sync: Option<(u16, i64)>,
+  /// (sequence ID of its Sync, that one's send time)
+  follow_up: Option<(u16, i64)>,
+}
+
+impl PendingSync {
+  /// The local receive time and the send time of the Sync, once both messages are there.
+  fn complete(&mut self) -> Option<(i64, i64)> {
+    let ((sequence_id, local), (associated_sequence_id, precise_origin)) = self.sync.zip(self.follow_up)?;
+    if sequence_id != associated_sequence_id {
+      return None;
+    }
+    *self = Self::default();
+    Some((local, precise_origin))
+  }
+}
+
 struct Follower {
   config: Ptpv1Config,
   me: PortId,
@@ -166,8 +188,7 @@ struct Follower {
   leader: Option<(PortId, Grandmaster)>,
   leader_heard: Instant,
   servo: Servo,
-  /// Sync waiting for its Follow_Up: (sequence ID, local receive time)
-  pending_sync: Option<(u16, i64)>,
+  pending_sync: PendingSync,
   delay_req_sequence: u16,
   /// the Delay_Req waiting for its time and its response
   pending_delay_req: Option<PendingDelayReq>,
@@ -225,7 +246,7 @@ impl Follower {
     self.leader = Some((source, grandmaster));
     *self.leader_shared.lock().unwrap() = Some(grandmaster);
     self.servo.reset();
-    self.pending_sync = None;
+    self.pending_sync = PendingSync::default();
     self.pending_delay_req = None;
   }
 
@@ -270,7 +291,8 @@ impl Follower {
         self.leader_heard = Instant::now();
         self.stats.syncs_from_leader.fetch_add(1, Ordering::Relaxed);
         if header.assist {
-          self.pending_sync = Some((header.sequence_id, local));
+          self.pending_sync.sync = Some((header.sequence_id, local));
+          self.complete_sync();
         } else {
           self.servo.add_sync(local, origin);
           self.publish();
@@ -280,13 +302,8 @@ impl Follower {
         if self.leader.map(|(s, _)| s) != Some(header.source) {
           return;
         }
-        if let Some((sequence_id, local)) = self.pending_sync {
-          if sequence_id == associated_sequence_id {
-            self.pending_sync = None;
-            self.servo.add_sync(local, precise_origin);
-            self.publish();
-          }
-        }
+        self.pending_sync.follow_up = Some((associated_sequence_id, precise_origin));
+        self.complete_sync();
       }
       Body::DelayResp { receipt, requester, requester_sequence_id } => {
         if requester != self.me || self.leader.map(|(s, _)| s) != Some(header.source) {
@@ -300,6 +317,13 @@ impl Follower {
         self.complete_delay_req();
       }
       Body::DelayReq => self.answer_delay_req(header.source, header.sequence_id, local),
+    }
+  }
+
+  fn complete_sync(&mut self) {
+    if let Some((local, precise_origin)) = self.pending_sync.complete() {
+      self.servo.add_sync(local, precise_origin);
+      self.publish();
     }
   }
 
@@ -332,7 +356,7 @@ impl Follower {
     );
     self.leader = None;
     *self.leader_shared.lock().unwrap() = None;
-    self.pending_sync = None;
+    self.pending_sync = PendingSync::default();
     self.pending_delay_req = None;
     self.servo.reset();
     self.sender.send_replace(Some(overlay));
@@ -512,7 +536,7 @@ impl Ptpv1ClockSource {
       leader: None,
       leader_heard: Instant::now(),
       servo: Servo::new(),
-      pending_sync: None,
+      pending_sync: PendingSync::default(),
       delay_req_sequence: 0,
       pending_delay_req: None,
       next_delay_req: Instant::now() + DELAY_REQ_INTERVAL,
@@ -584,5 +608,28 @@ impl ClockSource for Ptpv1ClockSource {
   fn shutdown(&self) -> BoxFuture<'static, ()> {
     self.stop();
     Box::pin(async {})
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::PendingSync;
+
+  #[test]
+  fn sync_and_follow_up_in_either_order() {
+    let mut pending = PendingSync { sync: Some((1, 100)), follow_up: None };
+    assert_eq!(pending.complete(), None);
+    pending.follow_up = Some((1, 5100));
+    assert_eq!(pending.complete(), Some((100, 5100)));
+    pending.follow_up = Some((2, 5200));
+    assert_eq!(pending.complete(), None);
+    pending.sync = Some((2, 200));
+    assert_eq!(pending.complete(), Some((200, 5200)));
+    // Sync 3 was lost: its Follow_Up isn't Sync 4's
+    pending.follow_up = Some((3, 5300));
+    pending.sync = Some((4, 400));
+    assert_eq!(pending.complete(), None);
+    pending.follow_up = Some((4, 5400));
+    assert_eq!(pending.complete(), Some((400, 5400)));
   }
 }
