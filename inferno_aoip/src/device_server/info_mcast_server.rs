@@ -518,17 +518,19 @@ fn clock_status_content(
 ) -> Vec<u8> {
   let mut own_id = [0u8; 8];
   own_id[..6].copy_from_slice(mac);
-  let (clock_state, servo_state, master) = match (freq_offset, master_clock) {
-    (Some(_), Some(master)) => (3u16 /* disciplined */, 3u16 /* synchronized */, master),
-    _ => (
-      if has_clock {
-        2 /* undisciplined */
-      } else {
-        0 /* none */
-      },
-      4, /* unknown */
-      &own_id[..],
-    ),
+  // A fallback device UUID is not evidence that the device is leading.
+  let leader = master_clock
+    .filter(|id| has_clock && freq_offset.is_some() && id.len() == 8 && id.iter().any(|&b| b != 0));
+  let master = leader.unwrap_or(&own_id);
+  let port_state = match leader {
+    Some(id) if id == own_id => 6, // leader
+    Some(_) => 9,                  // follower
+    None => 0,
+  };
+  let (clock_state, servo_state) = match port_state {
+    9 => (3, 3),              // disciplined, synchronized
+    _ if has_clock => (2, 4), // undisciplined, unknown
+    _ => (0, 4),              // none, unknown
   };
   let mut bytes = ByteBuffer::new();
   bytes.set_endian(bytebuffer::Endian::BigEndian);
@@ -544,7 +546,11 @@ fn clock_status_content(
   bytes.write_u16(0);
   bytes.write_bytes(master);
   bytes.write_bytes(master);
-  bytes.write_bytes(&[0u8; 76]);
+  bytes.write_u16(u16::from(leader.is_some())); // base port count
+  bytes.write_u16(0); // no extension: Statime does not export domain or priorities
+  bytes.write_u16(port_state);
+  bytes.write_u16(0);
+  bytes.write_bytes(&[0u8; 68]);
   bytes.into_vec()
 }
 
@@ -918,6 +924,31 @@ mod tests {
     write[36..40].copy_from_slice(&96000u32.to_be_bytes());
     assert!(is_settings_write(&write));
     assert!(!is_settings_write(&query[..32]), "lock status query has no body");
+  }
+
+  #[test]
+  fn clock_port_role_uses_the_exported_identity_only_with_a_live_clock() {
+    let remote = [0x6c, 0x6e, 0x07, 0xff, 0xfe, 0x05, 0x7e, 0xe0];
+    let mut own = [0; 8];
+    own[..6].copy_from_slice(&MAC);
+    for (live, offset, leader, role) in [
+      (true, Some(5187), Some(remote), 9),
+      (true, Some(0), Some(own), 6),
+      (true, Some(0), None, 0),
+      (false, Some(0), Some(remote), 0),
+      (true, None, Some(remote), 0),
+      (true, Some(0), Some([0; 8]), 0),
+    ] {
+      // NetAudio measures offsets from the opcode, after the 24-byte packet header.
+      let mut r = vec![0x07, 0x2a, 0, 0x20, 0, 0, 0, 0];
+      r.extend(clock_status_content(&MAC, live, offset, leader.as_ref().map(|id| &id[..])));
+      let field = |i: usize| u16::from_be_bytes([r[i], r[i + 1]]);
+      assert_eq!(field(0x2c), u16::from(role != 0));
+      assert_eq!(field(0x2e), 0);
+      assert_eq!(field(0x30), role);
+      assert_eq!(field(0x32), 0);
+      assert_eq!(field(0x0a) == 3, role == 9);
+    }
   }
 
   #[test]
