@@ -127,3 +127,17 @@ fn device_on_ports_in_use_fails_and_is_started_again_once_free() {
   stream.close();
   assert!(!SharedDevice::is_open(&id));
 }
+
+#[test]
+fn a_device_opened_again_at_once_gets_its_ports_back() {
+  init_log();
+  let clock: Arc<dyn ClockSource> = Arc::new(FreeRunningClockSource::new());
+  let mut stream =
+    Stream::new(Direction::Playback, settings("core-reopen", 63, 46300)).with_clock_source(clock);
+  let buffer = AppBuffer::new();
+  for _ in 0..10 {
+    assert_eq!(buffer.prepare(&mut stream), Ok(Prepared::Started));
+    assert!(stream.start(SAMPLE_RATE as u64).is_some());
+    stream.close();
+  }
+}
