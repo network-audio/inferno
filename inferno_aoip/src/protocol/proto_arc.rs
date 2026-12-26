@@ -236,9 +236,14 @@ pub mod rename_rx_channels {
   }
 }
 
+/// First word of an IPv4 socket descriptor: length 8, address family 2.
+pub const SOCKET_DESCRIPTOR_IPV4: u16 = 0x0802;
+
 #[derive(Debug, binary_serde::BinarySerde, Default)]
 pub struct DestinationSocketDescriptor {
-  pub unknown1_8002: u16,
+  /// Descriptor length in bytes (8) and address family (2 = IPv4), like a BSD sockaddr_in.
+  /// Dante hardware writes 0x0802 here in TX and RX flow listings; see SOCKET_DESCRIPTOR_IPV4.
+  pub length_and_family: u16,
   pub port: u16,
   pub addr: [u8; 4],
 }
@@ -710,13 +715,17 @@ mod tests {
 
   #[test]
   fn destination_socket_descriptor_roundtrip() {
-    let original =
-      DestinationSocketDescriptor { unknown1_8002: 0x8002, port: 5004, addr: [192, 168, 1, 100] };
+    let original = DestinationSocketDescriptor {
+      length_and_family: SOCKET_DESCRIPTOR_IPV4,
+      port: 5004,
+      addr: [192, 168, 1, 100],
+    };
     let bytes = original.binary_serialize_to_array(binary_serde::Endianness::Big);
     let deserialized =
       DestinationSocketDescriptor::binary_deserialize(bytes.as_slice(), binary_serde::Endianness::Big)
         .unwrap();
-    assert_eq!(original.unknown1_8002, deserialized.unknown1_8002);
+    assert_eq!(original.length_and_family, deserialized.length_and_family);
+    assert_eq!(&bytes.as_slice()[..2], &[0x08, 0x02]);
     assert_eq!(original.port, deserialized.port);
     assert_eq!(original.addr, deserialized.addr);
   }
